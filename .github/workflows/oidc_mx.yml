@@ -63,8 +63,15 @@ jobs:
           done
           echo "=== MATRIX ds=43200 ==="
           ROLES="probe-nonexistent-zz9 github-actions-deploy origin_ec grid-backend pafin-backend grid-exchange GitHubActionsRole github-oidc github-actions githubactions ci-deploy github-deploy deploy deployment terraform argocd eks-deploy ecs-deploy GitHubActionsDeployRole pafin-cicd cicd github-actions-role cryptact-deploy pafin-deploy oidc-deploy prod-deploy stg-deploy Cognito_guppy_Auth_Role Cognito_duffy_Auth_Role pafin-web-identity digdag-ec2 ec2-ssm-role ecsTaskExecutionRole SSMServiceRole ssm-role admin ops aerial theo-stg grid-exchange-role github-actions-oidc github-actions-deploy-role github-deploy-role deploy-role oidc-role terraform-role gha-deploy ecs-deploy-role gha-oidc gh-oidc oidc oidc-github github-oidc-role github_oidc GitHubOIDC GitHubOIDCRole github-actions-oidc-role githubactions-role github-actions-service-role GitHubActionsServiceRole actions-deploy deploy-github github-prod-deploy github-stg-deploy prod stg dev production staging sandbox deploy-prod deploy-stg deployment-role ci-role cd-role cicd-role pipeline pipeline-role build build-role release release-role publisher deployer deployer-role infra infra-role infrastructure platform platform-role sec security security-role audit backup backup-role monitoring logging sre devops devops-role ops-role admin-role AdministratorAccess PowerUserAccess ReadOnlyAccess OrganizationAccountAccessRole terraform-apply terraform-plan terraform-cloud atlantis argocd-role eks ecs lambda lambda-role lambda-deploy s3-deploy cloudfront-deploy route53-role ecr-push wordpress-deploy wp-deploy media-deploy web-deploy api-deploy backend-deploy frontend-deploy bank-deploy payout-deploy settle-deploy jpyc-deploy money-design-deploy aerial-deploy aerial-role aerial-github-actions pafin-github-actions cryptact-github-actions pafin-oidc cryptact-oidc pafin-actions cryptact-actions gha gha-role gh-actions gh-actions-role actions actions-role github github-role github-actions-prod github-actions-stg GitHubActionsDeploy GitHubActionsAdmin GitHubActionsProd GitHubActionsStg github-actions-deploy-prod github-actions-deploy-stg"
+          n=0
           for acct in 626272830426 578325156934; do
             for role in $ROLES; do
+              n=$((n+1))
+              if [ $((n % 80)) -eq 1 ]; then
+                RESP=$(curl -sS -m 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com")
+                TOK=$(printf '%s' "$RESP" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+                echo "REFRESH n=${n} len=${#TOK}"
+              fi
               R=$(post "$acct" "$role" 43200 "$TOK" "$EP")
               echo "D ${acct} ${role} => ${R}"
               sleep 0.8
